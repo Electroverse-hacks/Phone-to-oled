@@ -1,0 +1,427 @@
+/*
+  ElectroVerse: Phone to OLED (with Doodle mode)
+  Board : ESP8266 / NodeMCU
+  OLED  : SSD1306 128x64 I2C (address 0x3C)
+  Wiring: VCC -> 3V3, GND -> G, SDA -> D2, SCL -> D1
+  Libs  : Adafruit SSD1306, Adafruit GFX (install from Library Manager)
+
+  Modes : 0 = Static text, 1 = Scrolling ticker, 2 = Doodle (draw with your finger)
+*/
+
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ====== EDIT THESE ======
+const char* WIFI_SSID = "YOUR_WIFI_NAME";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+// ========================
+
+#define STEP_MS 50
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+GFXcanvas1 doodle(128, 64);          // persistent 1-bit drawing layer (1 KB)
+ESP8266WebServer server(80);
+
+String msg = "";
+uint8_t mode = 0;   // 0 = static, 1 = ticker, 2 = doodle
+uint8_t sz = 1;     // text size 1..3
+uint8_t spd = 3;    // ticker speed 1..6 px per step
+int tickerX = 128;
+bool dirty = true;
+unsigned long lastStep = 0;
+
+const char PAGE[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ElectroVerse OLED</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:#f3f5ff;padding:22px 16px 40px;
+background:radial-gradient(120% 80% at 50% -10%,#212f7a 0,#0a0f24 62%) fixed;
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:460px;margin:0 auto}
+h1{font-size:1.6rem;margin:0;letter-spacing:.2px}
+h1 span{color:#8e9cff}
+.tag{color:#9aa3c7;margin:2px 0 18px;font-size:.92rem}
+.panel{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.15);
+border-radius:22px;padding:16px;margin-bottom:14px;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+canvas{display:block;width:100%;aspect-ratio:2/1;background:#000;border-radius:10px;
+image-rendering:pixelated;touch-action:none;box-shadow:0 0 0 3px #11172f,0 0 34px rgba(142,156,255,.4)}
+canvas.draw{cursor:crosshair}
+label.l{display:block;color:#9aa3c7;font-size:.88rem;margin:14px 0 6px}
+textarea{width:100%;height:92px;resize:none;border-radius:14px;border:1px solid rgba(255,255,255,.2);
+background:rgba(5,8,22,.6);color:#fff;font:inherit;padding:12px}
+textarea:focus,button:focus-visible{outline:2px solid #8e9cff;outline-offset:2px}
+.seg{display:flex;gap:6px}
+.seg button,.act button{flex:1;padding:11px 8px;border-radius:12px;border:1px solid rgba(255,255,255,.2);
+background:rgba(255,255,255,.06);color:#e8ecff;font:inherit;cursor:pointer}
+.seg button.on{background:#8e9cff;color:#0a0f24;border-color:#8e9cff;font-weight:600}
+.row{display:flex;justify-content:space-between;align-items:center;margin-top:14px;gap:10px}
+input[type=range]{width:100%;accent-color:#8e9cff}
+input[type=checkbox]{width:20px;height:20px;accent-color:#8e9cff}
+.act{display:flex;gap:8px;margin-top:16px}
+.act .send{flex:2;background:#8e9cff;color:#0a0f24;border-color:#8e9cff;font-weight:700}
+.hint{color:#9aa3c7;font-size:.85rem;margin:12px 0 0}
+#st{color:#9aa3c7;font-size:.85rem;min-height:1.2em;margin-top:10px}
+[hidden]{display:none!important}
+</style></head><body><main>
+<h1>Electro<span>Verse</span></h1>
+<p class="tag">Learn • Build • Experiment</p>
+
+<section class="panel">
+<canvas id="cv" width="128" height="64"></canvas>
+
+<label class="l">Display mode</label>
+<div class="seg" id="gm">
+  <button data-v="0" class="on">Static</button>
+  <button data-v="1">Ticker</button>
+  <button data-v="2">Doodle</button>
+</div>
+
+<div id="tc">
+  <label class="l" for="t">Your message</label>
+  <textarea id="t" maxlength="200" placeholder="Type anything to show on the display"></textarea>
+
+  <label class="l">Text size</label>
+  <div class="seg" id="gs"><button data-v="1" class="on">Small</button><button data-v="2">Medium</button><button data-v="3">Large</button></div>
+
+  <div id="sp" hidden>
+    <label class="l" for="p">Ticker speed</label>
+    <input type="range" id="p" min="1" max="6" value="3">
+  </div>
+
+  <div class="row"><label for="live">Send as I type</label><input type="checkbox" id="live" checked></div>
+</div>
+
+<div id="dc" hidden>
+  <label class="l">Tool</label>
+  <div class="seg" id="gt"><button data-v="1" class="on">Pen</button><button data-v="0">Eraser</button></div>
+
+  <label class="l">Brush size</label>
+  <div class="seg" id="gb"><button data-v="1" class="on">Thin</button><button data-v="2">Medium</button><button data-v="3">Thick</button></div>
+
+  <p class="hint">Draw on the preview above with your finger. It shows up on the OLED as you draw.</p>
+</div>
+
+<div class="act"><button id="clr">Clear screen</button><button id="snd" class="send">Send to display</button></div>
+<div id="st"></div>
+</section>
+</main>
+<script>
+const $=i=>document.getElementById(i);
+let mode=0,size=1,tx=128,tm,tool=1,brush=1;
+const cv=$('cv'),cx=cv.getContext('2d');
+const dd=document.createElement('canvas');dd.width=128;dd.height=64;
+const dx=dd.getContext('2d');
+const txt=()=>$('t').value.replace(/\n/g,' ');
+const STEP=50;
+
+function status(s){$('st').textContent=s}
+function send(){
+  fetch('/set?t='+encodeURIComponent(txt())+'&m='+mode+'&s='+size+'&p='+$('p').value)
+   .then(()=>status(mode===2?'Doodle mode on':'Sent to display'))
+   .catch(()=>status('Cannot reach the display. Check that your phone is on the same WiFi.'));
+}
+function later(){if(mode!==2&&$('live').checked){clearTimeout(tm);tm=setTimeout(send,200)}}
+
+function ui(){
+  $('tc').hidden=mode===2;
+  $('dc').hidden=mode!==2;
+  $('sp').hidden=mode!==1;
+  $('snd').hidden=mode===2;
+  cv.classList.toggle('draw',mode===2);
+  redraw();
+}
+function seg(id,set,onchange){
+  $(id).addEventListener('click',e=>{
+    const b=e.target.closest('button');if(!b)return;
+    [...$(id).children].forEach(x=>x.classList.remove('on'));
+    b.classList.add('on');set(+b.dataset.v);
+    if(onchange)onchange();
+  });
+}
+seg('gm',v=>mode=v,()=>{tx=128;ui();if(mode===2)send();else later()});
+seg('gs',v=>size=v,()=>{tx=128;later()});
+seg('gt',v=>tool=v);
+seg('gb',v=>brush=v);
+$('t').addEventListener('input',()=>{tx=128;later()});
+$('p').addEventListener('input',later);
+$('snd').onclick=send;
+$('clr').onclick=()=>{
+  if(mode===2){
+    dx.clearRect(0,0,128,64);redraw();
+    fetch('/clear?d=1').then(()=>status('Drawing cleared')).catch(()=>status('Cannot reach the display.'));
+  }else{
+    $('t').value='';
+    fetch('/clear').then(()=>status('Screen cleared')).catch(()=>status('Cannot reach the display.'));
+  }
+};
+
+// ---------- Doodle ----------
+dx.fillStyle='#d6e2ff';
+function redraw(){
+  if(mode!==2)return;
+  cx.fillStyle='#000';cx.fillRect(0,0,128,64);
+  cx.drawImage(dd,0,0);
+}
+// Same stamp + Bresenham logic as the ESP8266, so phone and OLED match pixel for pixel
+function stamp(x,y,c,w){
+  const h=w>>1;
+  if(c)dx.fillRect(x-h,y-h,w,w);else dx.clearRect(x-h,y-h,w,w);
+}
+function line(x0,y0,x1,y1,c,w){
+  const ddx=Math.abs(x1-x0),sx=x0<x1?1:-1,ddy=-Math.abs(y1-y0),sy=y0<y1?1:-1;
+  let err=ddx+ddy;
+  for(;;){
+    stamp(x0,y0,c,w);
+    if(x0===x1&&y0===y1)break;
+    const e2=2*err;
+    if(e2>=ddy){err+=ddy;x0+=sx}
+    if(e2<=ddx){err+=ddx;y0+=sy}
+  }
+}
+let q=[],busy=false,last=null;
+function flush(){
+  if(busy||!q.length)return;
+  busy=true;
+  const body=q.join(';');q=[];
+  fetch('/draw',{method:'POST',headers:{'Content-Type':'text/plain'},body})
+    .catch(()=>status('Cannot reach the display. Check that your phone is on the same WiFi.'))
+    .finally(()=>{busy=false;flush()});
+}
+function pos(e){
+  const r=cv.getBoundingClientRect();
+  return [
+    Math.max(0,Math.min(127,Math.floor((e.clientX-r.left)/r.width*128))),
+    Math.max(0,Math.min(63,Math.floor((e.clientY-r.top)/r.height*64)))
+  ];
+}
+function seglen(a,b){
+  const w=tool?brush:brush*3;
+  line(a[0],a[1],b[0],b[1],tool,w);
+  q.push([a[0],a[1],b[0],b[1],tool,w].join(','));
+  redraw();flush();
+}
+cv.addEventListener('pointerdown',e=>{
+  if(mode!==2)return;
+  e.preventDefault();cv.setPointerCapture(e.pointerId);
+  last=pos(e);seglen(last,last);
+});
+cv.addEventListener('pointermove',e=>{
+  if(mode!==2||!last)return;
+  e.preventDefault();
+  const p=pos(e);
+  if(p[0]!==last[0]||p[1]!==last[1]){seglen(last,p);last=p}
+});
+['pointerup','pointercancel'].forEach(n=>cv.addEventListener(n,()=>{last=null}));
+
+// Load whatever is already on the ESP's doodle layer
+fetch('/buf').then(r=>r.arrayBuffer()).then(b=>{
+  const u=new Uint8Array(b);if(u.length!==1024)return;
+  const img=dx.createImageData(128,64);
+  for(let i=0;i<1024;i++)for(let k=0;k<8;k++)if(u[i]&(0x80>>k)){
+    const x=(i%16)*8+k,y=Math.floor(i/16),o=(y*128+x)*4;
+    img.data[o]=214;img.data[o+1]=226;img.data[o+2]=255;img.data[o+3]=255;
+  }
+  dx.putImageData(img,0,0);redraw();
+}).catch(()=>{});
+
+// ---------- Live text preview (mirrors the OLED logic) ----------
+function frame(){
+  if(mode===2)return;
+  cx.fillStyle='#000';cx.fillRect(0,0,128,64);
+  cx.fillStyle='#d6e2ff';cx.textBaseline='top';
+  cx.font=(7*size+1)+'px monospace';
+  const t=txt(),cw=6*size,ch=8*size;
+  if(mode===1){
+    const w=t.length*cw,sp=+$('p').value;
+    if(w>0){tx-=sp;if(tx<-w)tx=128}
+    for(let i=0;i<t.length;i++)cx.fillText(t[i],tx+i*cw,(64-ch)/2);
+  }else{
+    const cpl=Math.floor(128/cw),vis=Math.floor(64/ch),lines=Math.ceil(t.length/cpl);
+    const off=lines>vis?Math.floor(Date.now()/1500)%(lines-vis+1):0;
+    for(let i=0;i<t.length;i++)cx.fillText(t[i],(i%cpl)*cw,(Math.floor(i/cpl)-off)*ch);
+  }
+}
+setInterval(frame,STEP);
+</script></body></html>
+)rawliteral";
+
+// ---------- Doodle helpers ----------
+void stamp(int x, int y, uint16_t c, int w) {
+  doodle.fillRect(x - w / 2, y - w / 2, w, w, c);
+}
+
+void drawSeg(int x0, int y0, int x1, int y1, uint16_t c, int w) {
+  int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+  int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+  int err = dx + dy;
+  for (;;) {
+    stamp(x0, y0, c, w);
+    if (x0 == x1 && y0 == y1) break;
+    int e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+
+// Body format: "x0,y0,x1,y1,c,w;x0,y0,x1,y1,c,w;..."
+void handleDraw() {
+  String body = server.arg("plain") + ";";
+  int v[6], n = 0, cur = 0;
+  bool have = false;
+  for (unsigned int i = 0; i < body.length(); i++) {
+    char ch = body[i];
+    if (ch >= '0' && ch <= '9') {
+      cur = cur * 10 + (ch - '0');
+      have = true;
+    } else {
+      if (have) v[n++] = cur;
+      cur = 0;
+      have = false;
+      if (n == 6) {
+        drawSeg(v[0], v[1], v[2], v[3], v[4] ? 1 : 0, constrain(v[5], 1, 12));
+        n = 0;
+      }
+    }
+  }
+  dirty = true;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleBuf() {
+  server.send_P(200, "application/octet-stream", (PGM_P)doodle.getBuffer(), 1024);
+}
+
+// ---------- Existing handlers ----------
+void handleRoot() {
+  server.send_P(200, "text/html", PAGE);
+}
+
+void handleSet() {
+  if (server.hasArg("t")) {
+    msg = server.arg("t");
+    msg.replace("\n", " ");
+    if (msg.length() > 200) msg = msg.substring(0, 200);
+  }
+  mode = constrain(server.arg("m").toInt(), 0, 2);
+  sz = constrain(server.arg("s").toInt(), 1, 3);
+  spd = constrain(server.arg("p").toInt(), 1, 6);
+  tickerX = 128;
+  dirty = true;
+  server.send(200, "text/plain", "ok");
+}
+
+void handleClear() {
+  if (server.hasArg("d")) doodle.fillScreen(0);
+  else msg = "";
+  dirty = true;
+  server.send(200, "text/plain", "ok");
+}
+
+void showBoot(const String& a, const String& b = "") {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextWrap(true);
+  display.setCursor(0, 0);
+  display.println(a);
+  if (b.length()) display.println(b);
+  display.display();
+}
+
+void render() {
+  if (mode == 2) {                       // doodle: only redraw when something changed
+    if (!dirty) return;
+    display.clearDisplay();
+    display.drawBitmap(0, 0, doodle.getBuffer(), 128, 64, SSD1306_WHITE);
+    display.display();
+    dirty = false;
+    return;
+  }
+
+  int cw = 6 * sz, ch = 8 * sz;
+  int cpl = 128 / cw, vis = 64 / ch;
+  int lines = (msg.length() + cpl - 1) / cpl;
+  bool animated = (mode == 1 && msg.length() > 0) || (mode == 0 && lines > vis);
+  if (!animated && !dirty) return;
+
+  display.clearDisplay();
+  display.setTextSize(sz);
+  display.setTextColor(SSD1306_WHITE);
+
+  if (mode == 1) {
+    display.setTextWrap(false);
+    int w = msg.length() * cw;
+    if (w > 0) {
+      tickerX -= spd;
+      if (tickerX < -w) tickerX = 128;
+    }
+    display.setCursor(tickerX, (64 - ch) / 2);
+    display.print(msg);
+  } else {
+    display.setTextWrap(true);
+    int off = 0;
+    if (lines > vis) off = (millis() / 1500) % (lines - vis + 1);
+    display.setCursor(0, -off * ch);
+    display.print(msg);
+  }
+  display.display();
+  dirty = false;
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(4, 5);          // SDA = D2 (GPIO4), SCL = D1 (GPIO5)
+  Wire.setClock(400000);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED not found. Check wiring.");
+    while (true) delay(1000);
+  }
+  doodle.fillScreen(0);
+  showBoot("ElectroVerse", "Connecting to WiFi...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+    if (millis() - t0 > 20000) {
+      showBoot("WiFi failed.", "Check name/password");
+      delay(5000);
+      ESP.restart();
+    }
+  }
+  String ip = WiFi.localIP().toString();
+  Serial.println("\nOpen http://" + ip);
+  MDNS.begin("electroverse");
+
+  server.on("/", handleRoot);
+  server.on("/set", handleSet);
+  server.on("/clear", handleClear);
+  server.on("/draw", HTTP_POST, handleDraw);
+  server.on("/buf", handleBuf);
+  server.begin();
+
+  showBoot("Open on your phone:", ip);
+  delay(4000);
+  msg = "";
+  dirty = true;
+}
+
+void loop() {
+  server.handleClient();
+  MDNS.update();
+  if (millis() - lastStep >= STEP_MS) {
+    lastStep = millis();
+    render();
+  }
+}
